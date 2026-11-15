@@ -49,6 +49,55 @@ function makeCtxThrow(): UsageFetchContext {
 }
 
 describe("synthetic usage provider", () => {
+	it("parses the current planWeeklyLimit percentage without requiring dollar balances", async () => {
+		const report = await syntheticUsageProvider.fetchUsage(
+			{ provider: "synthetic", credential: makeCredential() },
+			makeCtx({
+				subscription: { limit: 500, requests: 0, renewsAt: "2026-11-15T10:01:58.119Z" },
+				planWeeklyLimit: {
+					nextRegenAt: "2026-11-15T08:01:53.000Z",
+					percentRemaining: 65.24715275397797,
+					nextRegenPercent: 2,
+				},
+			}),
+		);
+
+		expect(report?.limits).toMatchObject([
+			{
+				id: "synthetic:usd:7d",
+				label: "Synthetic Weekly Quota",
+				scope: { provider: "synthetic", windowId: "7d", shared: true },
+				window: {
+					id: "7d",
+					label: "7d · regen 2%/tick",
+					durationMs: 604_800_000,
+					resetsAt: Date.parse("2026-11-15T08:01:53.000Z"),
+					resetLabel: "regen",
+				},
+				amount: { unit: "percent" },
+				status: "ok",
+			},
+		]);
+		expect(report?.limits).toHaveLength(1);
+		expect(report?.limits[0]?.amount.used).toBeCloseTo(34.75284724602203);
+		expect(report?.limits[0]?.amount.remaining).toBeCloseTo(65.24715275397797);
+		expect(report?.limits[0]?.amount.usedFraction).toBeCloseTo(0.3475284724602203);
+		expect(report?.limits[0]?.amount.remainingFraction).toBeCloseTo(0.6524715275397797);
+	});
+
+	it("does not report a retired five-hour lane when the current weekly plan is present", async () => {
+		const report = await syntheticUsageProvider.fetchUsage(
+			{ provider: "synthetic", credential: makeCredential() },
+			makeCtx({
+				...FULL_FIXTURE,
+				planWeeklyLimit: { percentRemaining: 50, nextRegenPercent: 2 },
+			}),
+		);
+
+		expect(report?.limits.map(limit => limit.id)).toEqual(["synthetic:usd:7d"]);
+		expect(report?.limits[0]?.amount.used).toBeCloseTo(50);
+	});
+
 	it("happy path: full fixture returns exactly 2 limits — 5h rolling and weekly credits", async () => {
 		const report = await syntheticUsageProvider.fetchUsage!(
 			{ provider: "synthetic", credential: makeCredential(), signal: undefined },
