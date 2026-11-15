@@ -12,61 +12,152 @@ function params(apiKey: string): UsageFetchParams {
 	};
 }
 
-/**
- * Payload shape observed from `GET https://ollama.com/api/usage` (first
- * reported in ollama/ollama#12532, 2026-07-29): per-window fractional usage
- * plus request counts per model, no reset timestamps.
- */
+/** Legacy-plan response documented by https://docs.ollama.com/api/balance. */
 function happyPayload() {
 	return {
-		activity: {
-			cost: "0.00000",
-			period: { type: "last_4_weeks", starting_at: "2026-07-06T00:00:00Z", ending_at: "2026-08-01T12:00:00Z" },
-			models: [],
+		included: {
+			session: { remaining_percent: 95.4, resets_at: "2026-08-01T17:00:00Z" },
+			weekly: { remaining_percent: 94.9, resets_at: "2026-08-03T00:00:00Z" },
 		},
-		limits: {
-			session: { usage: 0.046, models: [{ name: "glm-5.2", request_count: 34 }] },
-			weekly: { usage: 0.051, models: [{ name: "glm-5.2", request_count: 254 }] },
-		},
+		purchased: { balance_usd: 0 },
 	};
 }
 
 describe("ollama-cloud usage provider", () => {
-	test("fetches the account usage endpoint with the API key and parses window fractions", async () => {
+	test("fetches legacy session and weekly limits from the balance endpoint", async () => {
 		const requests: { url: string; init?: RequestInit }[] = [];
 		const fetchMock: FetchImpl = (input, init) => {
 			requests.push({ url: String(input), init });
-			return Promise.resolve(Response.json(happyPayload()));
+			return Promise.resolve(
+				Response.json({
+					included: {
+						session: { remaining_percent: 75, resets_at: "2026-10-01T07:00:00Z" },
+						weekly: { remaining_percent: 40, resets_at: "2026-10-05T00:00:00Z" },
+					},
+					purchased: { balance_usd: 25 },
+				}),
+			);
 		};
 
 		const report = await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), { fetch: fetchMock });
 
 		expect(requests).toHaveLength(1);
-		expect(requests[0]?.url).toBe("https://ollama.com/api/usage");
+		expect(requests[0]?.url).toBe("https://ollama.com/api/balance");
 		expect(new Headers(requests[0]?.init?.headers).get("Authorization")).toBe("Bearer sk-test");
+		expect(report?.limits).toEqual([
+			{
+				id: "ollama-cloud:session",
+				label: "Ollama Cloud Session",
+				scope: { provider: "ollama-cloud", windowId: "5h", shared: true },
+				window: {
+					id: "5h",
+					label: "Session",
+					durationMs: 18_000_000,
+					resetsAt: Date.parse("2026-10-01T07:00:00Z"),
+				},
+				amount: {
+					used: 25,
+					remaining: 75,
+					usedFraction: 0.25,
+					remainingFraction: 0.75,
+					unit: "percent",
+				},
+				status: "ok",
+			},
+			{
+				id: "ollama-cloud:weekly",
+				label: "Ollama Cloud Weekly",
+				scope: { provider: "ollama-cloud", windowId: "7d", shared: true },
+				window: {
+					id: "7d",
+					label: "Weekly",
+					durationMs: 604_800_000,
+					resetsAt: Date.parse("2026-10-05T00:00:00Z"),
+				},
+				amount: {
+					used: 60,
+					remaining: 40,
+					usedFraction: 0.6,
+					remainingFraction: 0.4,
+					unit: "percent",
+				},
+				status: "ok",
+			},
+		]);
+	});
+
+	test("fetches current-plan included and purchased credit balances", async () => {
+		const fetchMock: FetchImpl = () =>
+			Promise.resolve(
+				Response.json({
+					included: {
+						balance_usd: 72.5,
+						allowance_usd: 100,
+						period: { from: "2026-09-15T09:30:00Z", until: "2026-10-15T09:30:00Z" },
+					},
+					purchased: { balance_usd: 25 },
+				}),
+			);
+
+		const report = await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), { fetch: fetchMock });
+
+		expect(report?.limits).toEqual([
+			{
+				id: "ollama-cloud:included",
+				label: "Ollama Cloud Included Credits",
+				scope: { provider: "ollama-cloud", windowId: "monthly", shared: true },
+				window: { id: "monthly", label: "Monthly", resetsAt: Date.parse("2026-10-15T09:30:00Z") },
+				amount: {
+					used: 27.5,
+					limit: 100,
+					remaining: 72.5,
+					usedFraction: 0.275,
+					remainingFraction: 0.725,
+					unit: "usd",
+				},
+				status: "ok",
+			},
+			{
+				id: "ollama-cloud:purchased",
+				label: "Ollama Cloud Purchased Credits",
+				scope: { provider: "ollama-cloud", windowId: "balance", shared: true },
+				amount: { remaining: 25, unit: "usd" },
+			},
+		]);
+	});
+
+	test("normalizes documented remaining percentages into used quota", async () => {
+		const report = await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), {
+			fetch: () => Promise.resolve(Response.json(happyPayload())),
+		});
+
 		expect(report).toMatchObject({
 			provider: "ollama-cloud",
 			limits: [
 				{
 					id: "ollama-cloud:session",
 					window: { id: "5h", durationMs: 18_000_000 },
-					amount: { used: 4.6, usedFraction: 0.046, unit: "percent" },
+					amount: { unit: "percent" },
 					status: "ok",
 				},
 				{
 					id: "ollama-cloud:weekly",
 					window: { id: "7d", durationMs: 604_800_000 },
-					amount: { used: 5.1, usedFraction: 0.051, unit: "percent" },
+					amount: { unit: "percent" },
 					status: "ok",
 				},
 			],
 		});
+		expect(report?.limits[0]?.amount.used).toBeCloseTo(4.6);
+		expect(report?.limits[0]?.amount.usedFraction).toBeCloseTo(0.046);
+		expect(report?.limits[1]?.amount.used).toBeCloseTo(5.1);
+		expect(report?.limits[1]?.amount.usedFraction).toBeCloseTo(0.051);
 	});
 
-	test("flags exhausted and warning windows from the fraction", async () => {
+	test("flags exhausted and warning windows from the remaining percentage", async () => {
 		const payload = happyPayload();
-		payload.limits.session.usage = 1.0;
-		payload.limits.weekly.usage = 0.93;
+		payload.included.session.remaining_percent = 0;
+		payload.included.weekly.remaining_percent = 7;
 		const fetchMock: FetchImpl = () => Promise.resolve(Response.json(payload));
 
 		const report = await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), { fetch: fetchMock });
@@ -76,9 +167,9 @@ describe("ollama-cloud usage provider", () => {
 		expect(report?.limits[1]?.amount.remainingFraction).toBeCloseTo(0.07);
 	});
 
-	test("skips a window whose usage fraction is missing but keeps the other", async () => {
+	test("skips a window whose remaining percentage is missing but keeps the other", async () => {
 		const payload = happyPayload();
-		payload.limits.session = { models: [] } as unknown as typeof payload.limits.session;
+		payload.included.session = {} as typeof payload.included.session;
 		const fetchMock: FetchImpl = () => Promise.resolve(Response.json(payload));
 
 		const report = await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), { fetch: fetchMock });
@@ -86,8 +177,8 @@ describe("ollama-cloud usage provider", () => {
 		expect(report?.limits.map(limit => limit.id)).toEqual(["ollama-cloud:weekly"]);
 	});
 
-	test("returns null when neither window carries a usage fraction", async () => {
-		const fetchMock: FetchImpl = () => Promise.resolve(Response.json({ limits: {} }));
+	test("returns null when the balance response carries no quota", async () => {
+		const fetchMock: FetchImpl = () => Promise.resolve(Response.json({ included: {}, purchased: {} }));
 
 		const report = await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), { fetch: fetchMock });
 

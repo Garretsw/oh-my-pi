@@ -1,45 +1,87 @@
 import { ProviderHttpError } from "../error";
 import type { UsageFetchContext, UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "../usage";
 import { isRecord } from "../utils";
-import { HOUR_MS, usageStatus, WEEK_MS } from "./shared";
+import { HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
 
 const OLLAMA_PROVIDER = "ollama";
 const OLLAMA_CLOUD_PROVIDER = "ollama-cloud";
 
-/**
- * Ollama Cloud account usage endpoint. Returns per-window fractional usage
- * (`limits.session.usage` / `limits.weekly.usage`, 0..1) plus rolling-day
- * activity metadata; authenticated with the same API key used for inference.
- * Reset timestamps are not part of the payload — the pricing page documents
- * the cadence (5-hour session / 7-day weekly) but not the phase.
- */
-const OLLAMA_CLOUD_USAGE_URL = "https://ollama.com/api/usage";
+/** Account balances and quota resets; `/api/usage` now exposes historical activity instead. */
+const OLLAMA_CLOUD_USAGE_URL = "https://ollama.com/api/balance";
 
-/**
- * Parse one `limits.*` window. `usage` values are fractions (0..1) of the
- * window quota — a 4.6% used session arrives as 0.046.
- */
-function parseWindowLimit(
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Parse a legacy plan's remaining-percentage window and its absolute reset. */
+function parseLegacyLimit(
 	raw: unknown,
 	provider: UsageFetchParams["provider"],
 	window: { id: "session" | "weekly"; windowId: "5h" | "7d"; label: string; durationMs: number },
 ): UsageLimit | null {
 	if (!isRecord(raw)) return null;
-	const usedFraction = raw.usage;
-	if (typeof usedFraction !== "number" || !Number.isFinite(usedFraction) || usedFraction < 0) return null;
+	const remainingPercent = finiteNumber(raw.remaining_percent);
+	if (remainingPercent === undefined || remainingPercent < 0 || remainingPercent > 100) return null;
+	const usedFraction = 1 - remainingPercent / 100;
+	const resetsAt = parseIsoTimestamp(raw.resets_at);
 	return {
 		id: `ollama-cloud:${window.id}`,
 		label: `Ollama Cloud ${window.label}`,
 		scope: { provider, windowId: window.windowId, shared: true },
-		window: { id: window.windowId, label: window.label, durationMs: window.durationMs },
+		window: {
+			id: window.windowId,
+			label: window.label,
+			durationMs: window.durationMs,
+			...(resetsAt !== undefined ? { resetsAt } : {}),
+		},
 		amount: {
 			unit: "percent",
-			used: Math.round(usedFraction * 10_000) / 100,
+			used: 100 - remainingPercent,
+			remaining: remainingPercent,
 			usedFraction,
-			remainingFraction: Math.max(1 - usedFraction, 0),
+			remainingFraction: remainingPercent / 100,
 		},
 		status: usageStatus(usedFraction),
 	};
+}
+
+/** Parse monthly included credits and the separate unexpired purchased balance. */
+function parseCreditLimits(payload: Record<string, unknown>, provider: UsageFetchParams["provider"]): UsageLimit[] {
+	if (!isRecord(payload.included)) return [];
+	const balance = finiteNumber(payload.included.balance_usd);
+	const allowance = finiteNumber(payload.included.allowance_usd);
+	if (balance === undefined || allowance === undefined || allowance <= 0 || balance < 0) return [];
+	const used = Math.max(allowance - balance, 0);
+	const usedFraction = Math.min(used / allowance, 1);
+	const period = isRecord(payload.included.period) ? payload.included.period : undefined;
+	const resetsAt = parseIsoTimestamp(period?.until);
+	const limits: UsageLimit[] = [
+		{
+			id: "ollama-cloud:included",
+			label: "Ollama Cloud Included Credits",
+			scope: { provider, windowId: "monthly", shared: true },
+			...(resetsAt !== undefined ? { window: { id: "monthly", label: "Monthly", resetsAt } } : {}),
+			amount: {
+				used,
+				limit: allowance,
+				remaining: balance,
+				usedFraction,
+				remainingFraction: Math.max(1 - usedFraction, 0),
+				unit: "usd",
+			},
+			status: usageStatus(usedFraction),
+		},
+	];
+	const purchased = isRecord(payload.purchased) ? finiteNumber(payload.purchased.balance_usd) : undefined;
+	if (purchased !== undefined && purchased >= 0) {
+		limits.push({
+			id: "ollama-cloud:purchased",
+			label: "Ollama Cloud Purchased Credits",
+			scope: { provider, windowId: "balance", shared: true },
+			amount: { remaining: purchased, unit: "usd" },
+		});
+	}
+	return limits;
 }
 
 async function fetchOllamaLocalUsage(params: UsageFetchParams, _ctx: UsageFetchContext): Promise<UsageReport | null> {
@@ -84,16 +126,16 @@ async function fetchOllamaCloudUsage(params: UsageFetchParams, ctx: UsageFetchCo
 	const payload: unknown = await response.json();
 	if (!isRecord(payload)) return null;
 
-	const rawLimits = isRecord(payload.limits) ? payload.limits : undefined;
-	const limits: UsageLimit[] = [];
-	const session = parseWindowLimit(rawLimits?.session, params.provider, {
+	const included = isRecord(payload.included) ? payload.included : undefined;
+	const limits = parseCreditLimits(payload, params.provider);
+	const session = parseLegacyLimit(included?.session, params.provider, {
 		id: "session",
 		windowId: "5h",
 		label: "Session",
 		durationMs: 5 * HOUR_MS,
 	});
 	if (session) limits.push(session);
-	const weekly = parseWindowLimit(rawLimits?.weekly, params.provider, {
+	const weekly = parseLegacyLimit(included?.weekly, params.provider, {
 		id: "weekly",
 		windowId: "7d",
 		label: "Weekly",
@@ -120,8 +162,10 @@ export const ollamaUsageProvider: UsageProvider = {
 	validatesCredentials: false,
 };
 
-/** Ollama Cloud usage via the account `/api/usage` endpoint. */
+/** Ollama Cloud quota and credits via the account `/api/balance` endpoint. */
 export const ollamaCloudUsageProvider: UsageProvider = {
+	// Balance reports must not reuse snapshots fetched from the former analytics schema.
+	cacheVersion: 1,
 	id: OLLAMA_CLOUD_PROVIDER,
 	fetchUsage: fetchOllamaCloudUsage,
 	supports: params =>
