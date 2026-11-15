@@ -55,29 +55,37 @@ function parseWeeklyTokenLimit(raw: unknown, provider: UsageFetchParams["provide
 	const maxCredits = parseDollarAmount(raw.maxCredits);
 	const percentRemaining = typeof raw.percentRemaining === "number" ? raw.percentRemaining : undefined;
 	const nextRegenAt = parseIsoTimestamp(raw.nextRegenAt);
+	const hasValidPercent = percentRemaining !== undefined && percentRemaining >= 0 && percentRemaining <= 100;
 
-	if (remainingCredits === undefined && maxCredits === undefined) return null;
+	if (remainingCredits === undefined && maxCredits === undefined && !hasValidPercent) return null;
 
-	const usedFraction =
-		percentRemaining !== undefined ? Math.min(Math.max(1 - percentRemaining / 100, 0), 1) : undefined;
+	const usedFraction = hasValidPercent ? 1 - percentRemaining / 100 : undefined;
 	const used = usedFraction !== undefined && maxCredits !== undefined ? usedFraction * maxCredits : undefined;
 	const nextRegenCredits = parseDollarAmount(raw.nextRegenCredits);
+	const nextRegenPercent = typeof raw.nextRegenPercent === "number" ? raw.nextRegenPercent : undefined;
+	const regenLabel =
+		nextRegenCredits !== undefined
+			? ` · regen $${nextRegenCredits.toFixed(2)}/tick`
+			: nextRegenPercent !== undefined
+				? ` · regen ${nextRegenPercent}%/tick`
+				: "";
 	const window: UsageWindow = {
 		id: "7d",
-		label: nextRegenCredits !== undefined ? `7d · regen $${nextRegenCredits.toFixed(2)}/tick` : "7d",
+		label: `7d${regenLabel}`,
 		durationMs: WEEK_MS,
 		...(nextRegenAt !== undefined ? { resetsAt: nextRegenAt, resetLabel: "regen" } : {}),
 	};
+	const hasDollarAmounts = remainingCredits !== undefined || maxCredits !== undefined;
 	const amount = buildUsageAmount({
-		used,
-		limit: maxCredits,
-		remaining: remainingCredits,
+		used: hasDollarAmounts ? used : usedFraction === undefined ? undefined : usedFraction * 100,
+		limit: hasDollarAmounts ? maxCredits : hasValidPercent ? 100 : undefined,
+		remaining: hasDollarAmounts ? remainingCredits : percentRemaining,
 		usedFraction,
-		unit: "usd",
+		unit: hasDollarAmounts ? "usd" : "percent",
 	});
 	return {
 		id: "synthetic:usd:7d",
-		label: "Synthetic Credits",
+		label: hasDollarAmounts ? "Synthetic Credits" : "Synthetic Weekly Quota",
 		scope: { provider, windowId: "7d", shared: true },
 		window,
 		amount,
@@ -113,10 +121,12 @@ async function fetchSyntheticUsage(params: UsageFetchParams, ctx: UsageFetchCont
 
 	const limits: UsageLimit[] = [];
 
-	const fiveHour = parseRollingFiveHourLimit(payload.rollingFiveHourLimit, params.provider);
+	const fiveHour = payload.planWeeklyLimit
+		? null
+		: parseRollingFiveHourLimit(payload.rollingFiveHourLimit, params.provider);
 	if (fiveHour) limits.push(fiveHour);
 
-	const weekly = parseWeeklyTokenLimit(payload.weeklyTokenLimit, params.provider);
+	const weekly = parseWeeklyTokenLimit(payload.planWeeklyLimit ?? payload.weeklyTokenLimit, params.provider);
 	if (weekly) limits.push(weekly);
 
 	if (limits.length === 0) return null;
@@ -131,6 +141,8 @@ async function fetchSyntheticUsage(params: UsageFetchParams, ctx: UsageFetchCont
 }
 
 export const syntheticUsageProvider: UsageProvider = {
+	// Current weekly plans may not carry the credit amounts cached by earlier parsers.
+	cacheVersion: 1,
 	id: "synthetic",
 	fetchUsage: fetchSyntheticUsage,
 	supports: params => params.provider === "synthetic" && params.credential.type === "api_key",

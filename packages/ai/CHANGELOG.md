@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed Synthetic `/usage` showing no quota for current weekly plans that report percentages without USD balances
 - Fixed Ollama Cloud `/usage` showing no quota after Ollama moved remaining limits and credits to `/api/balance`
 - Fixed Xiaomi MiMo API-key login failing with `Unsupported model mimo-v2.5` after the V2.5 retirement ([#16727](https://github.com/can1357/oh-my-pi/pull/16727) by [@LiPu-jpg](https://github.com/LiPu-jpg))
 - Fixed non-streaming requests reporting a missing API key when the credential resolver actually failed, hiding auth broker, OAuth and network outages behind "No API key" ([#16655](https://github.com/can1357/oh-my-pi/pull/16655) by [@adi-IL](https://github.com/adi-IL))
