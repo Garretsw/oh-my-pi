@@ -1,68 +1,114 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * A multiplexer reports focus on every client attach. A tmux control-mode client (`-CC`) rebuilds its
- * view from the bytes it receives after attaching, so a session that keeps diffing against the pane
- * it believes is showing (as after a detach) hands the new client nothing: the screen must be
- * written whole again on focus-in.
+ * A multiplexer reports focus on every client attach. A tmux control-mode client (`-CC`: iTerm2,
+ * Shellfish) rebuilds its view from the bytes it receives after attaching, so a session that keeps
+ * diffing against the screen it believes is showing hands the new client nothing: on focus-in the
+ * fullscreen UI is written whole again, pictures included.
  */
-import { afterEach, expect, it } from "bun:test";
-import { createSurface, type Surface, type SurfaceTemplate } from "@oh-my-pi/pi-tui/surface";
-import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
-import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { describe, expect, it } from "bun:test";
+import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
+import { registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { KittyTerminal } from "kitty-vt-wasm";
+import { memoryHost } from "../helpers/ttui1";
 
-import { FakeDriver } from "../helpers/ttui1";
+const TMUX = "/tmp/tmux-1000/default,1234,0";
+const FOCUS_IN = "\x1b[I";
+const FOCUS_OUT = "\x1b[O";
+/** What a control-mode client shows after rebuilding the pane from nothing. */
+const BLANK = "\x1b[H\x1b[2J";
 
-/** Backends a test started: stopped, and their surfaces disposed, after it. */
-const started: { backend: TermBackend; surface: Surface }[] = [];
-afterEach(() => {
-	for (const { backend, surface } of started.splice(0)) {
-		backend.stop();
-		surface.dispose();
-	}
-});
+/** One opaque 72×12 sixel stripe, as PNG bytes. */
+const pixels = decodeSixelToPng(Buffer.from('\x1bP9;1;0q"1;1;72;12#1;2;100;0;0#1!72~$-!72~$-\x1b\\'));
 
-/** A started backend over a {@link FakeDriver} reporting `multiplexer`; `attach` is a client attach. */
-function mount(multiplexer: "tmux" | null) {
-	const driver = new FakeDriver();
-	driver.resetReplays = true;
-	driver.capabilities = { ...driver.capabilities, multiplexer };
-	const surface = createSurface(
-		(): SurfaceTemplate => ({ main: <rows lines={["one", "two", "three"]} />, dock: <rows lines={["> prompt"]} /> }),
-	);
-	const backend = new TermBackend({ surface, driver, theme: () => PLAIN_THEME, separator: () => 0 });
-	backend.start();
-	started.push({ backend, surface });
-	const lastKind = (): string | undefined => driver.frames.at(-1)?.history?.kind;
-	return {
-		driver,
-		attach: (): void => {
-			// What tmux delivers around a client attaching to an already-focused pane.
-			backend.dispatch({ type: "focus", focused: false });
-			backend.dispatch({ type: "focus", focused: true });
-			backend.renderNow();
+async function session(env: Record<string, string>, picture = false) {
+	const vt = KittyTerminal.createSync({ columns: 20, rows: 6, scrollback: 100 });
+	const blob = picture ? registerBlob(pixels, "image/png") : undefined;
+	const { term, host, ...hosted } = await memoryHost(
+		() => ({
+			main: [
+				blob ? <image w={72} h={12} alt="stripe" blob={blob} /> : undefined,
+				<rows lines={["one", "two", "three"]} />,
+			],
+			dock: <rows lines={["> prompt"]} />,
+		}),
+		{
+			terminal: {
+				columns: vt.columns,
+				rows: vt.rows,
+				env: { ...env, ...(picture ? { PI_FORCE_IMAGE_PROTOCOL: "kitty", PI_KITTY_PLACEHOLDERS: "0" } : {}) },
+				onWrite: data => vt.write(data),
+				cursor: () => vt.cursor,
+			},
+			host: { screen: () => "fullscreen", separator: () => 0, frameInterval: 0 },
 		},
-		lastKind,
+	);
+	/** Delivers `input`, renders a frame and returns the bytes written meanwhile. */
+	const next = async (input = ""): Promise<string> => {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const off = host.onFrame(() => {
+			off();
+			resolve();
+		});
+		const before = term.output.length;
+		if (input) term.feed(input);
+		host.requestFrame();
+		await promise;
+		return term.output.slice(before).join("");
+	};
+	const screen = (): string[] => Array.from({ length: vt.rows }, (_, row) => vt.line(row).trimEnd());
+	await next();
+	return {
+		vt,
+		next,
+		screen,
+		async [Symbol.asyncDispose]() {
+			try {
+				await hosted[Symbol.asyncDispose]();
+			} finally {
+				if (blob) releaseBlob(blob);
+				vt.dispose();
+			}
+		},
 	};
 }
 
-it("writes the display whole again when a multiplexer reports focus-in", () => {
-	const { attach, lastKind } = mount("tmux");
-	attach();
-	expect(lastKind()).toBe("replay");
-});
+describe("focus-in after a multiplexer client attach", () => {
+	it("restores every row of a client that rebuilt its view blank", async () => {
+		await using s = await session({ TMUX });
+		const shown = s.screen();
+		expect(shown).toContain("> prompt");
+		s.vt.write(BLANK);
 
-it("does not replay for a focus-out in a multiplexer", () => {
-	const { driver, lastKind } = mount("tmux");
-	const before = driver.frames.length;
-	driver.input?.({ type: "focus", focused: false });
-	expect(driver.frames.length).toBe(before);
-	expect(lastKind()).not.toBe("replay");
-});
+		await s.next(FOCUS_OUT + FOCUS_IN);
 
-it("does not replay on focus-in outside a multiplexer", () => {
-	const { driver, lastKind } = mount(null);
-	const before = driver.frames.length;
-	driver.input?.({ type: "focus", focused: true });
-	expect(driver.frames.length).toBe(before);
-	expect(lastKind()).not.toBe("replay");
+		expect(s.screen()).toEqual(shown);
+	});
+
+	it("sends the pictures again, since the client dropped them with the view", async () => {
+		await using s = await session({ TMUX }, true);
+		s.vt.write(BLANK);
+
+		const written = await s.next(FOCUS_OUT + FOCUS_IN);
+
+		// Kitty graphics upload (`a=t`), wrapped in tmux passthrough.
+		expect(written).toContain("_Ga=t,");
+	});
+
+	it("writes nothing for a focus-out alone", async () => {
+		await using s = await session({ TMUX });
+		s.vt.write(BLANK);
+
+		await s.next(FOCUS_OUT);
+
+		expect(s.screen().every(row => row === "")).toBe(true);
+	});
+
+	it("writes nothing for a focus-in outside a multiplexer", async () => {
+		await using s = await session({});
+		s.vt.write(BLANK);
+
+		await s.next(FOCUS_OUT + FOCUS_IN);
+
+		expect(s.screen().every(row => row === "")).toBe(true);
+	});
 });
