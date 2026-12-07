@@ -1792,6 +1792,10 @@ export class TermBackend {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
 			if (!event.focused && this.#window) this.clearHover();
+			// A multiplexer reports focus on every client attach. A control-mode client (tmux -CC)
+			// rebuilds its view from the bytes it receives, not from the pane the diff assumed was
+			// showing, so the screen is written whole once more.
+			if (event.focused && this.#driver.capabilities.multiplexer !== null) this.#driver.resetDisplay();
 		} else if (
 			event.type === "mouse" &&
 			this.#window &&
