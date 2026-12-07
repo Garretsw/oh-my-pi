@@ -24,7 +24,7 @@ function happyPayload() {
 }
 
 describe("ollama-cloud usage provider", () => {
-	test("fetches legacy session and weekly limits from the balance endpoint", async () => {
+	test("fetches legacy session and weekly limits and the purchased balance from the balance endpoint", async () => {
 		const requests: { url: string; init?: RequestInit }[] = [];
 		const fetchMock: FetchImpl = (input, init) => {
 			requests.push({ url: String(input), init });
@@ -57,6 +57,7 @@ describe("ollama-cloud usage provider", () => {
 				},
 				amount: {
 					used: 25,
+					limit: 100,
 					remaining: 75,
 					usedFraction: 0.25,
 					remainingFraction: 0.75,
@@ -76,12 +77,19 @@ describe("ollama-cloud usage provider", () => {
 				},
 				amount: {
 					used: 60,
+					limit: 100,
 					remaining: 40,
 					usedFraction: 0.6,
 					remainingFraction: 0.4,
 					unit: "percent",
 				},
 				status: "ok",
+			},
+			{
+				id: "ollama-cloud:purchased",
+				label: "Ollama Cloud Purchased Credits",
+				scope: { provider: "ollama-cloud", windowId: "balance", shared: true },
+				amount: { remaining: 25, unit: "usd" },
 			},
 		]);
 	});
@@ -152,6 +160,22 @@ describe("ollama-cloud usage provider", () => {
 		expect(report?.limits[0]?.amount.usedFraction).toBeCloseTo(0.046);
 		expect(report?.limits[1]?.amount.used).toBeCloseTo(5.1);
 		expect(report?.limits[1]?.amount.usedFraction).toBeCloseTo(0.051);
+		// An empty purchased balance is no quota: a zero `remaining` would read as an exhausted limit.
+		expect(report?.limits.map(limit => limit.id)).toEqual(["ollama-cloud:session", "ollama-cloud:weekly"]);
+	});
+
+	test("clamps a remaining percentage outside 0–100 instead of dropping the window", async () => {
+		const payload = happyPayload();
+		payload.included.session.remaining_percent = 100.0000001;
+		payload.included.weekly.remaining_percent = -0.5;
+		const fetchMock: FetchImpl = () => Promise.resolve(Response.json(payload));
+
+		const report = await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), { fetch: fetchMock });
+
+		expect(report?.limits.map(limit => [limit.id, limit.amount.usedFraction, limit.status])).toEqual([
+			["ollama-cloud:session", 0, "ok"],
+			["ollama-cloud:weekly", 1, "exhausted"],
+		]);
 	});
 
 	test("flags exhausted and warning windows from the remaining percentage", async () => {
@@ -201,14 +225,35 @@ describe("ollama-cloud usage provider", () => {
 		).toBeNull();
 	});
 
-	test("throws ProviderHttpError on non-2xx so credential health checks see the failure", async () => {
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(new Response("unauthorized", { status: 401, statusText: "Unauthorized" }));
+	test.each([401, 403])("throws ProviderHttpError on %i so credential health checks fail the key", async status => {
+		const fetchMock: FetchImpl = () => Promise.resolve(new Response("denied", { status }));
 
 		const promise = ollamaCloudUsageProvider.fetchUsage(params("sk-bad"), { fetch: fetchMock });
 
 		await expect(promise).rejects.toBeInstanceOf(ProviderHttpError);
-		await expect(promise).rejects.toMatchObject({ status: 401 });
+		await expect(promise).rejects.toMatchObject({ status });
+	});
+
+	test.each([
+		["a server error", () => Promise.resolve(new Response("unavailable", { status: 503 }))],
+		["a network failure", () => Promise.reject(new Error("offline"))],
+		["malformed JSON", () => Promise.resolve(new Response("not-json{{{{"))],
+	] as const)("returns no quota data for %s, leaving the key unknown", async (_case, fetch) => {
+		expect(await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), { fetch })).toBeNull();
+	});
+
+	test("reports a 429 with its Retry-After so the endpoint backs off", async () => {
+		const retryAfters: (string | null)[] = [];
+		const fetchMock: FetchImpl = () =>
+			Promise.resolve(new Response("slow down", { status: 429, headers: { "retry-after": "120" } }));
+
+		const report = await ollamaCloudUsageProvider.fetchUsage(params("sk-test"), {
+			fetch: fetchMock,
+			onRateLimit: retryAfter => retryAfters.push(retryAfter),
+		});
+
+		expect(report).toBeNull();
+		expect(retryAfters).toEqual(["120"]);
 	});
 });
 

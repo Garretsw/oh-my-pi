@@ -1,5 +1,6 @@
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type {
+	UsageAmount,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -8,7 +9,7 @@ import type {
 	UsageStatus,
 	UsageWindow,
 } from "../usage";
-import { buildUsageAmount, HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
+import { buildUsageAmount, HOUR_MS, parseIsoTimestamp, percentUsageAmount, usageStatus, WEEK_MS } from "./shared";
 
 const QUOTAS_URL = "https://api.synthetic.new/v2/quotas";
 
@@ -49,18 +50,41 @@ function parseRollingFiveHourLimit(raw: unknown, provider: UsageFetchParams["pro
 	};
 }
 
+/**
+ * The weekly amount. `percentRemaining` is authoritative for usage (clamped to 0–100); legacy dollar
+ * balances, when present, only scale it. Current plans report the percentage alone.
+ */
+function weeklyAmount(
+	percentRemaining: number | undefined,
+	remainingCredits: number | undefined,
+	maxCredits: number | undefined,
+): UsageAmount | null {
+	const percent = percentRemaining === undefined ? undefined : percentUsageAmount(100 - percentRemaining);
+	if (remainingCredits === undefined && maxCredits === undefined) return percent ?? null;
+	const usedFraction = percent?.usedFraction;
+	return buildUsageAmount({
+		used: usedFraction !== undefined && maxCredits !== undefined ? usedFraction * maxCredits : undefined,
+		limit: maxCredits,
+		remaining: remainingCredits,
+		usedFraction,
+		unit: "usd",
+	});
+}
+
 function parseWeeklyTokenLimit(raw: unknown, provider: UsageFetchParams["provider"]): UsageLimit | null {
 	if (!isRecord(raw)) return null;
-	const remainingCredits = parseDollarAmount(raw.remainingCredits);
-	const maxCredits = parseDollarAmount(raw.maxCredits);
-	const percentRemaining = typeof raw.percentRemaining === "number" ? raw.percentRemaining : undefined;
+	const percentRemaining =
+		typeof raw.percentRemaining === "number" && Number.isFinite(raw.percentRemaining)
+			? raw.percentRemaining
+			: undefined;
+	const amount = weeklyAmount(
+		percentRemaining,
+		parseDollarAmount(raw.remainingCredits),
+		parseDollarAmount(raw.maxCredits),
+	);
+	if (!amount) return null;
+
 	const nextRegenAt = parseIsoTimestamp(raw.nextRegenAt);
-	const hasValidPercent = percentRemaining !== undefined && percentRemaining >= 0 && percentRemaining <= 100;
-
-	if (remainingCredits === undefined && maxCredits === undefined && !hasValidPercent) return null;
-
-	const usedFraction = hasValidPercent ? 1 - percentRemaining / 100 : undefined;
-	const used = usedFraction !== undefined && maxCredits !== undefined ? usedFraction * maxCredits : undefined;
 	const nextRegenCredits = parseDollarAmount(raw.nextRegenCredits);
 	const nextRegenPercent = typeof raw.nextRegenPercent === "number" ? raw.nextRegenPercent : undefined;
 	const regenLabel =
@@ -75,17 +99,9 @@ function parseWeeklyTokenLimit(raw: unknown, provider: UsageFetchParams["provide
 		durationMs: WEEK_MS,
 		...(nextRegenAt !== undefined ? { resetsAt: nextRegenAt, resetLabel: "regen" } : {}),
 	};
-	const hasDollarAmounts = remainingCredits !== undefined || maxCredits !== undefined;
-	const amount = buildUsageAmount({
-		used: hasDollarAmounts ? used : usedFraction === undefined ? undefined : usedFraction * 100,
-		limit: hasDollarAmounts ? maxCredits : hasValidPercent ? 100 : undefined,
-		remaining: hasDollarAmounts ? remainingCredits : percentRemaining,
-		usedFraction,
-		unit: hasDollarAmounts ? "usd" : "percent",
-	});
 	return {
 		id: "synthetic:usd:7d",
-		label: hasDollarAmounts ? "Synthetic Credits" : "Synthetic Weekly Quota",
+		label: amount.unit === "usd" ? "Synthetic Credits" : "Synthetic Weekly Quota",
 		scope: { provider, windowId: "7d", shared: true },
 		window,
 		amount,

@@ -1618,7 +1618,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/olla
 
 - **Interactive Key Authentication**: Declared in `packages/catalog/src/compat/rules/auth/ollama-cloud.kdl` as a `login "api-key"` rule (`packages/ai/src/registry/engine/api-key.ts`), prompting for an API key generated at `https://ollama.com/settings/keys`, rejecting empty input with `ApiKeyRequiredError`.
 - **Environment Variable Resolution**: `descriptors.ts` (`packages/catalog/src/compat/rules/providers/ollama-cloud.kdl`) and `getEnvApiKey` (`packages/ai/src/stream.ts`) resolve credentials via `OLLAMA_CLOUD_API_KEY`.
-- **Usage Accounting**: `ollamaCloudUsageProvider` (`packages/ai/src/usage/ollama.ts`) fetches `GET https://ollama.com/api/balance` with the Bearer API key and validates the credential. Current plans report monthly included credits (`balance_usd`, `allowance_usd`, `period.until`) and the separate purchased credit balance; legacy percentage-based plans report `session` and `weekly` windows normalized into used quota.
+- **Usage Accounting**: `ollamaCloudUsageProvider` (`packages/ai/src/usage/ollama.ts`) fetches `GET https://ollama.com/api/balance` with the Bearer API key and validates the credential: a 401/403 fails the credential check, while other HTTP, network, and parse failures return no report (a 429 also backs the endpoint off by `Retry-After`). Current plans report monthly included credits (`balance_usd`, `allowance_usd`, `period.until`); legacy percentage-based plans report `session` and `weekly` windows, clamped to 0–100 and normalized into used quota. Any plan's purchased credit balance is reported when it is above zero.
 
 ### Catalog model handling
 
@@ -1950,7 +1950,7 @@ Synthetic is an AI platform offering dual API format support for its models, exp
 ### Auth & usage
 
 - **Authentication**: Key-based auth using `SYNTHETIC_API_KEY` (`packages/catalog/src/compat/rules/auth/synthetic.kdl`). Validated via a `login "api-key"` rule (`packages/ai/src/registry/engine/api-key.ts`) against `GET https://api.synthetic.new/openai/v1/models`.
-- **Usage & Quota Polling**: `syntheticUsageProvider` (`packages/ai/src/usage/synthetic.ts`) polls `GET https://api.synthetic.new/v2/quotas` with the bearer API key. Current weekly plans use the authoritative `planWeeklyLimit.percentRemaining` and regeneration metadata even without USD balances. Legacy `weeklyTokenLimit` balances and `rollingFiveHourLimit` remain supported; the 5-hour request window is omitted when the payload is a weekly plan. The weekly limit keeps the stable `synthetic:usd:7d` id so usage history survives parser changes.
+- **Usage & Quota Polling**: `syntheticUsageProvider` (`packages/ai/src/usage/synthetic.ts`) polls `GET https://api.synthetic.new/v2/quotas` with the bearer API key. Current weekly plans use the authoritative `planWeeklyLimit.percentRemaining` (clamped to 0–100) and regeneration metadata even without USD balances. Legacy `weeklyTokenLimit` balances and `rollingFiveHourLimit` remain supported; the 5-hour request window is omitted when the payload is a weekly plan. The weekly limit keeps the stable `synthetic:usd:7d` id so usage history survives parser changes.
 
 ### Catalog model handling
 

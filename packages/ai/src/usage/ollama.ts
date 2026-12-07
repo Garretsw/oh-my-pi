@@ -1,7 +1,15 @@
 import { ProviderHttpError } from "../error";
 import type { UsageFetchContext, UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "../usage";
 import { isRecord } from "../utils";
-import { HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
+import {
+	buildUsageAmount,
+	HOUR_MS,
+	parseIsoTimestamp,
+	percentUsageAmount,
+	throwOnUsageAuthFailure,
+	usageStatus,
+	WEEK_MS,
+} from "./shared";
 
 const OLLAMA_PROVIDER = "ollama";
 const OLLAMA_CLOUD_PROVIDER = "ollama-cloud";
@@ -21,8 +29,8 @@ function parseLegacyLimit(
 ): UsageLimit | null {
 	if (!isRecord(raw)) return null;
 	const remainingPercent = finiteNumber(raw.remaining_percent);
-	if (remainingPercent === undefined || remainingPercent < 0 || remainingPercent > 100) return null;
-	const usedFraction = 1 - remainingPercent / 100;
+	if (remainingPercent === undefined) return null;
+	const amount = percentUsageAmount(100 - remainingPercent);
 	const resetsAt = parseIsoTimestamp(raw.resets_at);
 	return {
 		id: `ollama-cloud:${window.id}`,
@@ -34,54 +42,49 @@ function parseLegacyLimit(
 			durationMs: window.durationMs,
 			...(resetsAt !== undefined ? { resetsAt } : {}),
 		},
-		amount: {
-			unit: "percent",
-			used: 100 - remainingPercent,
-			remaining: remainingPercent,
-			usedFraction,
-			remainingFraction: remainingPercent / 100,
-		},
-		status: usageStatus(usedFraction),
+		amount,
+		status: usageStatus(amount.usedFraction),
 	};
 }
 
-/** Parse monthly included credits and the separate unexpired purchased balance. */
-function parseCreditLimits(payload: Record<string, unknown>, provider: UsageFetchParams["provider"]): UsageLimit[] {
-	if (!isRecord(payload.included)) return [];
-	const balance = finiteNumber(payload.included.balance_usd);
-	const allowance = finiteNumber(payload.included.allowance_usd);
-	if (balance === undefined || allowance === undefined || allowance <= 0 || balance < 0) return [];
-	const used = Math.max(allowance - balance, 0);
-	const usedFraction = Math.min(used / allowance, 1);
-	const period = isRecord(payload.included.period) ? payload.included.period : undefined;
+/** Parse a current plan's monthly included credits. */
+function parseIncludedCredits(included: unknown, provider: UsageFetchParams["provider"]): UsageLimit | null {
+	if (!isRecord(included)) return null;
+	const balance = finiteNumber(included.balance_usd);
+	const allowance = finiteNumber(included.allowance_usd);
+	if (balance === undefined || allowance === undefined || allowance <= 0 || balance < 0) return null;
+	const amount = buildUsageAmount({
+		used: Math.max(allowance - balance, 0),
+		limit: allowance,
+		remaining: balance,
+		unit: "usd",
+	});
+	const period = isRecord(included.period) ? included.period : undefined;
 	const resetsAt = parseIsoTimestamp(period?.until);
-	const limits: UsageLimit[] = [
-		{
-			id: "ollama-cloud:included",
-			label: "Ollama Cloud Included Credits",
-			scope: { provider, windowId: "monthly", shared: true },
-			...(resetsAt !== undefined ? { window: { id: "monthly", label: "Monthly", resetsAt } } : {}),
-			amount: {
-				used,
-				limit: allowance,
-				remaining: balance,
-				usedFraction,
-				remainingFraction: Math.max(1 - usedFraction, 0),
-				unit: "usd",
-			},
-			status: usageStatus(usedFraction),
-		},
-	];
-	const purchased = isRecord(payload.purchased) ? finiteNumber(payload.purchased.balance_usd) : undefined;
-	if (purchased !== undefined && purchased >= 0) {
-		limits.push({
-			id: "ollama-cloud:purchased",
-			label: "Ollama Cloud Purchased Credits",
-			scope: { provider, windowId: "balance", shared: true },
-			amount: { remaining: purchased, unit: "usd" },
-		});
-	}
-	return limits;
+	return {
+		id: "ollama-cloud:included",
+		label: "Ollama Cloud Included Credits",
+		scope: { provider, windowId: "monthly", shared: true },
+		...(resetsAt !== undefined ? { window: { id: "monthly", label: "Monthly", resetsAt } } : {}),
+		amount,
+		status: usageStatus(amount.usedFraction),
+	};
+}
+
+/**
+ * Parse the purchased credit balance, which any plan may carry. An empty balance is omitted: it is
+ * not a quota the account has spent, and a zero `remaining` would read as an exhausted limit.
+ */
+function parsePurchasedCredits(purchased: unknown, provider: UsageFetchParams["provider"]): UsageLimit | null {
+	if (!isRecord(purchased)) return null;
+	const balance = finiteNumber(purchased.balance_usd);
+	if (balance === undefined || balance <= 0) return null;
+	return {
+		id: "ollama-cloud:purchased",
+		label: "Ollama Cloud Purchased Credits",
+		scope: { provider, windowId: "balance", shared: true },
+		amount: { remaining: balance, unit: "usd" },
+	};
 }
 
 async function fetchOllamaLocalUsage(params: UsageFetchParams, _ctx: UsageFetchContext): Promise<UsageReport | null> {
@@ -111,37 +114,47 @@ async function fetchOllamaCloudUsage(params: UsageFetchParams, ctx: UsageFetchCo
 		return null;
 	}
 
-	const response = await ctx.fetch(OLLAMA_CLOUD_USAGE_URL, {
-		headers: { Authorization: `Bearer ${params.credential.apiKey}` },
-		signal: params.signal,
-	});
-	if (!response.ok) {
-		throw new ProviderHttpError(
-			`Ollama Cloud usage endpoint returned ${response.status} ${response.statusText}`.trim(),
-			response.status,
-			{ headers: response.headers },
-		);
+	let payload: unknown;
+	try {
+		const response = await ctx.fetch(OLLAMA_CLOUD_USAGE_URL, {
+			headers: { Authorization: `Bearer ${params.credential.apiKey}` },
+			signal: params.signal,
+		});
+		// A rejected key fails the credential check; any other failure is transient and leaves it unknown.
+		throwOnUsageAuthFailure(response, "Ollama Cloud");
+		if (!response.ok) {
+			if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
+			ctx.logger?.warn("Ollama Cloud usage fetch failed", {
+				status: response.status,
+				statusText: response.statusText,
+			});
+			return null;
+		}
+		payload = await response.json();
+	} catch (error) {
+		if (error instanceof ProviderHttpError) throw error;
+		ctx.logger?.warn("Ollama Cloud usage fetch error", { error: String(error) });
+		return null;
 	}
-
-	const payload: unknown = await response.json();
 	if (!isRecord(payload)) return null;
 
 	const included = isRecord(payload.included) ? payload.included : undefined;
-	const limits = parseCreditLimits(payload, params.provider);
-	const session = parseLegacyLimit(included?.session, params.provider, {
-		id: "session",
-		windowId: "5h",
-		label: "Session",
-		durationMs: 5 * HOUR_MS,
-	});
-	if (session) limits.push(session);
-	const weekly = parseLegacyLimit(included?.weekly, params.provider, {
-		id: "weekly",
-		windowId: "7d",
-		label: "Weekly",
-		durationMs: WEEK_MS,
-	});
-	if (weekly) limits.push(weekly);
+	const limits = [
+		parseIncludedCredits(included, params.provider),
+		parseLegacyLimit(included?.session, params.provider, {
+			id: "session",
+			windowId: "5h",
+			label: "Session",
+			durationMs: 5 * HOUR_MS,
+		}),
+		parseLegacyLimit(included?.weekly, params.provider, {
+			id: "weekly",
+			windowId: "7d",
+			label: "Weekly",
+			durationMs: WEEK_MS,
+		}),
+		parsePurchasedCredits(payload.purchased, params.provider),
+	].filter((limit): limit is UsageLimit => limit !== null);
 
 	if (limits.length === 0) return null;
 
