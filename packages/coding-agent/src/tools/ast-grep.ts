@@ -23,6 +23,7 @@ import { formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { formatMatchLine } from "./match-line-format";
 import {
+	expandDelimitedPathEntries,
 	parseSearchPath,
 	relativeSearchResultPath,
 	resolveTargetResultPath,
@@ -30,7 +31,7 @@ import {
 	searchPathTier,
 } from "./path-utils";
 import { isRawSelector } from "./read-selector";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -125,6 +126,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			this.session.cwd,
 			entry => parseSearchPath(entry).basePath,
 		);
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { pat?: unknown; path?: string } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(a?.path), { label: "Pattern", value: a?.pat });
+	};
 	readonly label = "AST Grep";
 	readonly summary = "Search code with AST patterns (SHOULD be preferred for structural search)";
 	get description(): string {
@@ -192,7 +197,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			});
 			const filesystem = urlFilesystem.shellFilesystem();
 			const { searchPath, scopePath, isDirectory, multiTargets, globFilter } = await resolveToolSearchScope({
-				rawPaths: scopedPaths.length > 0 ? scopedPaths : ["."],
+				rawPaths: await expandDelimitedPathEntries(scopedPaths.length > 0 ? scopedPaths : ["."], this.session.cwd),
 				cwd: this.session.cwd,
 				internalUrlAction: "search",
 				filesystem: urlFilesystem,

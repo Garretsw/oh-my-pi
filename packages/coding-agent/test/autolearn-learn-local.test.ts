@@ -25,7 +25,7 @@ let summaryFile: string;
 let settings: Settings;
 
 beforeEach(() => {
-	temp = TempDir.createSync("@omp-learned-");
+	temp = TempDir.createSync("omp-learned-");
 	agentDir = temp.join("agent");
 	cwd = temp.join("project");
 	const root = getMemoryRoot(agentDir, cwd);
@@ -42,7 +42,14 @@ function save(content: string, context?: string) {
 }
 
 function sessionWithFile(sessionFile: string) {
-	return { sessionManager: { getSessionFile: () => sessionFile, getBranch: () => [], appendCustomEntry: () => "" } };
+	return {
+		sessionManager: {
+			getSessionFile: () => sessionFile,
+			getSessionId: () => "test-session",
+			getBranch: () => [],
+			appendCustomEntry: () => "",
+		},
+	};
 }
 
 function prompt(session?: Parameters<typeof buildMemoryToolDeveloperInstructions>[3]) {
@@ -182,6 +189,7 @@ describe("learned-lesson read-back", () => {
 		const session = {
 			sessionManager: {
 				getSessionFile: () => "session-active-startup.jsonl",
+				getSessionId: () => "test-session",
 				getBranch: () => [],
 				appendCustomEntry: () => "",
 			},

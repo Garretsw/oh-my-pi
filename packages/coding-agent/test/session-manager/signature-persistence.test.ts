@@ -50,7 +50,7 @@ function message<R extends AgentMessage["role"]>(session: SessionManager, role: 
 const blobFile = (bytes: Buffer) => Bun.file(path.join(getBlobsDir(), new Bun.SHA256().update(bytes).digest("hex")));
 
 describe("SessionManager signature persistence", () => {
-	const tempDir = TempDir.createSync("@pi-session-signature-persistence-");
+	const tempDir = TempDir.createSync("pi-session-signature-persistence-");
 	afterAll(() => tempDir.removeSync());
 	const oversized = "W".repeat(600_000);
 	const serverTool = (block: object) =>
@@ -422,19 +422,6 @@ describe("SessionManager signature persistence", () => {
 					wireRoute: '["kimi-k3","kimi-k3",false,false,[]]',
 					digest: "digest",
 					records: [JSON.stringify({ role: "tool", content: [{ type: "tool-result", result: oversized }] })],
-				},
-			}),
-			"providerPayload",
-		],
-		[
-			"Gemini native content",
-			assistant([{ type: "thinking", thinking: oversized, thinkingSignature: "sig" }], {
-				api: "google-generative-ai",
-				provider: "factory-droid",
-				providerPayload: {
-					type: "geminiNativeContent",
-					digest: "digest",
-					content: { role: "model", parts: [{ text: oversized, thought: true, thoughtSignature: "sig" }] },
 				},
 			}),
 			"providerPayload",

@@ -72,11 +72,11 @@ If omitted, it resolves:
 - `agentDir`: `~/.omp/agent` (via `getAgentDir()`)
 - `authStorage`: `discoverAuthStorage(agentDir, { settings, cwd })`
 - `modelRegistry`: a `ModelRegistry` using that auth store, `<agentDir>/models.yml`, effective settings, and the agent-directory model cache; background `refreshInBackground()` when the registry is not provided
-- `settings`: `await Settings.init({ cwd, agentDir })`
+- `settings`: `await (await Settings.init({ cwd, agentDir })).cloneForCwd(cwd)`, one per session: its model preset (`/modelpreset switch`, `modelPreset`) stays with that session. Changes made later on the `Settings.init` instance itself do not reach it.
 - `sessionManager`: `SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, agentDir))` (file-backed)
 - skills/rules/context files/prompt templates/slash commands/extensions/custom TS commands
 - built-in tools via `createTools(...)`
-- MCP tools (enabled by default; Exa MCP servers are folded into native Exa integration, and browser automation MCP servers are filtered when the built-in Eval browser prelude is enabled)
+- MCP tools (enabled by default; Exa MCP servers are folded into native Exa integration when that integration can serve the session — Exa enabled, and keyless web search allowed or an Exa key available — and browser automation MCP servers are filtered when the built-in Eval browser prelude is enabled)
 - LSP integration (enabled by default)
 - `eventBus`: new `EventBus()` unless supplied
 
@@ -234,6 +234,7 @@ const unsubscribe = session.subscribe(event => {
 - `cache_warming_start` / `cache_warming_end`
 - `config_warnings_changed`
 - `advisor_cost_changed` / `advisor_yielded`
+- `advisor_catchup_start` / `advisor_catchup_end` (the run is parked at a turn boundary until the named `advisors` catch up on review)
 
 `agent_end` includes `messages` and optional telemetry fields. It fires exactly
 once per run, when the run is over: nothing is streaming, no continuation is

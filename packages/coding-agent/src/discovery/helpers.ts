@@ -235,12 +235,32 @@ export function parseModelList(value: unknown): string[] | undefined {
 	return normalized.length > 0 ? normalized : undefined;
 }
 
+/**
+ * An agent's MCP server declaration, from frontmatter `mcp:` or `task.agentMcp`: absent, `*` or
+ * `true` → every server (`undefined`); `none`, `false` or `[]` → none; else the named servers. Any
+ * other value, YAML-null (an empty `mcp:` or a list commented out) and malformed values included,
+ * grants no server rather than widening access.
+ */
+export function parseAgentMcp(raw: unknown): string[] | undefined {
+	const flag = parseBoolean(raw);
+	const keyword = typeof raw === "string" ? raw.trim() : undefined;
+	if (raw === undefined || flag === true || keyword === "*") return undefined;
+	if (flag === false || keyword === "none") return [];
+	return (
+		parseArrayOrCSV(raw)
+			?.map(s => s.trim())
+			.filter(Boolean) ?? []
+	);
+}
+
 /** Parsed agent fields from frontmatter (excludes source/filePath/systemPrompt) */
 export interface ParsedAgentFields {
 	name: string;
 	description: string;
 	tools?: string[];
 	spawns?: string[] | "*";
+	/** MCP servers the agent's sessions see: absent = every server, empty = none. */
+	mcp?: string[];
 	model?: string[];
 	output?: unknown;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -337,6 +357,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		const trimmed = frontmatter.advisor.trim();
 		if (trimmed) advisor = trimmed;
 	}
+	const mcp = parseAgentMcp(frontmatter.mcp);
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
@@ -353,6 +374,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		description,
 		tools,
 		spawns,
+		mcp,
 		model,
 		output,
 		thinkingLevel,
@@ -1007,6 +1029,40 @@ export function parseClaudePluginsRegistry(content: string): ClaudePluginsRegist
 	)
 		return null;
 	return data;
+}
+
+const projectWalkCache = new WeakMap<
+	LoadContext,
+	{ cwd: string; home: string; repoRoot: string | null; dirs: readonly string[] }
+>();
+/**
+ * Project walk for third-party config dirs (`.agent[s]/`, `.claude/`): `ctx.cwd` and its
+ * ancestors, closest first, through `ctx.repoRoot` (or `ctx.home` without a repo).
+ *
+ * Home itself is skipped: its config dirs are user-level. Comparisons are canonical, so a
+ * `$HOME` reached through a symlink (`/home -> /var/home`) still matches a realpath cwd
+ * (issues #1116, #23128).
+ */
+export function getProjectWalkDirs(ctx: LoadContext): readonly string[] {
+	// Every provider and capability walks the same ancestors; each step realpaths, so walk once per context.
+	const cached = projectWalkCache.get(ctx);
+	if (cached && cached.cwd === ctx.cwd && cached.home === ctx.home && cached.repoRoot === ctx.repoRoot) {
+		return cached.dirs;
+	}
+	const home = normalizePathForComparison(ctx.home);
+	const stop = normalizePathForComparison(ctx.repoRoot ?? ctx.home);
+	const dirs: string[] = [];
+	let current = ctx.cwd;
+	while (true) {
+		const here = normalizePathForComparison(current);
+		if (here !== home) dirs.push(current);
+		if (here === stop) break;
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	projectWalkCache.set(ctx, { cwd: ctx.cwd, home: ctx.home, repoRoot: ctx.repoRoot, dirs });
+	return dirs;
 }
 
 /** Project discovery never examines home or shared temporary roots, or their ancestors. */
