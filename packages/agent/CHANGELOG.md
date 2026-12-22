@@ -2,6 +2,125 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Restored `prompt_cache_key` on V2 OpenAI/Codex remote compaction requests that inherit a live wire prefix, preventing WebSocket prompt-cache misses in normal sessions while still keeping explicit family-key gating intact.
+
+## [19.8.9] - 2026-12-22
+
+### Fixed
+
+- Steering messages with audio now wait for the next request so their audio is counted against the model’s decoded-audio limit ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- `Agent.buildSideRequestContext` accepts the destination model so compaction uses that model’s image and audio limits, even when it differs from the active model ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- Fixed an issue where resuming a run after a `!!` command or another message excluded from context could skip unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing
+
+## [19.8.7] - 2026-12-21
+
+### Breaking Changes
+
+- Agents can now start without a model, and `Agent.setModel(undefined)` clears the current model. Callers must handle `undefined` when reading `AgentState.model`, or use `Agent.requireModel()` to get the model or throw a `No model configured` error ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
+
+### Fixed
+
+- Fixed an OpenAI prompt cache miss during remote compaction when conversation history quoted reasoning tags or edit headers.
+
+## [19.8.5] - 2026-12-20
+
+### Added
+
+- `AgentTelemetryConfig.userId` and `AgentTelemetryConfig.sessionId` stamp every span with the semconv `user.id` and `session.id`; `session.id` defaults to the conversation, so a host can keep subagent and advisor spans in the root session. Attribute resolvers and span hooks receive both, and `telemetrySessionId()` derives a child's session ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+
+### Fixed
+
+- Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.
+
+## [19.8.3] - 2026-12-19
+
+### Fixed
+
+- Fixed compaction cutting at or counting context-excluded messages, and allowed `$` Python executions to start retained turns ([#23370](https://github.com/can1357/oh-my-pi/pull/23370) by [@eggpeat](https://github.com/eggpeat))
+- Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
+- Compaction and handoff summarization now keep the provider's error classification, so a context-overflow error shrinks the summary window instead of aborting the compaction ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
+
+## [19.7.0] - 2026-12-15
+
+### Breaking Changes
+
+- Removed `AppendOnlyContextManager` and `InheritedToolDescriptions`. Use `Agent.commitWireTools()` to pin the tool definitions sent to model providers.
+
+### Added
+
+- Added `WireTools` to manage the tool definitions sent with model requests. Use the `Agent` methods `commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()`, and `adoptWireTools()` to pin, carry forward, preview, restore, and inherit tool definitions, respectively. Compare committed request settings with `wireToolsHash`, `systemPromptHash`, `wireModelKey`, and `sameToolSchemas`.
+- Added `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` to observe model requests as they are handed to the provider, after the before-model-call gate. The loop callback also receives the provider context used to build the request.
+
+### Fixed
+
+- Reduced prompt-cache invalidations when a tool result arrives after a model request has already been sent. Late results are appended to the conversation rather than replacing the placeholder in the cached prefix.
+- Fixed OpenAI remote compaction so it can still trim an oversized tool result when the tool configuration or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed append-only context syncing so requests no longer reuse stale conversation content and tool definitions are resent when their `deferLoading` or `native` settings change ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
+- `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
+
+### Fixed
+
+- Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+- Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
+- Fixed output-token fitting skipping the earlier conversation when the last response billed tokens but reported zero context occupancy ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
+
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- `onTurnEnd` hooks now receive a `continuesTurn` flag that indicates whether the next request resumes the current turn or starts a new one ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- When a watchdog timeout returns an empty error, the agent now preserves streamed assistant output and discards unfinished tool calls before recovering the turn ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo)).
+- Context compaction now keeps collapsed tool exchanges visible to the model as placeholders, counts those placeholders toward the token budget, and avoids counting the same savings twice. `elidedOutputTokens` reports only the removed tool-call arguments.
+
+## [19.5.0] - 2026-12-11
+
+### Added
+
+- `Agent.continue()` now accepts `firstRequestEffort` to override the configured effort for the first inference request only. Subsequent tool rounds still use the configured effort.
+
+### Fixed
+
+- Improved Shake planning performance in long sessions by skipping older history that Shake cannot modify after compaction.
+- Pending tool requirements retry without forcing a tool on models that do not support it, and report retries rather than forced turns if the requirement stays unmet ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
+
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- Set `ShakeConfig.thinkingSavings` to let context reduction drop whole assistant thinking blocks rather than compact them. `ProgressiveShakePlan.thinkingBlocksDropped` reports how many blocks were dropped.
+
+### Fixed
+
+- Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed an issue where background job completions and other notifications could be lost if a queued follow-up failed to load just before the agent stopped ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
+- Fixed V2 remote compaction for GPT-6.2 Sol and Azure OpenAI so it reuses the prompt cache from normal conversation turns ([#22097](https://github.com/can1357/oh-my-pi/pull/22097) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

@@ -28,6 +28,7 @@ interface AppKeybindings {
 	"app.retry": true;
 	"app.message.dequeue": true;
 	"app.btw.inject": true;
+	"app.btw.fold": true;
 	"app.clipboard.pasteImage": true;
 	"app.clipboard.pasteTextRaw": true;
 	"app.clipboard.copyLine": true;
@@ -180,7 +181,7 @@ export const KEYBINDINGS = {
 		// Enter chords (Ctrl/Alt/Cmd+Enter), which various terminals swallow or
 		// fold into plain Enter. The idle "F5 to Retry" status row advertises it.
 		defaultKeys: ["f5", "alt+r"],
-		description: "Retry last failed assistant turn",
+		description: "Retry last failed assistant turn, or abort and retry the request in flight",
 	},
 	"app.message.dequeue": {
 		// Shift+Up is listed alongside Alt+Up because macOS Terminal.app consumes Option
@@ -191,6 +192,10 @@ export const KEYBINDINGS = {
 	"app.btw.inject": {
 		defaultKeys: "alt+i",
 		description: "Send a /btw answer's steering prompt to the main session",
+	},
+	"app.btw.fold": {
+		defaultKeys: "alt+s",
+		description: "Minimize or expand the latest aside or /btw note",
 	},
 	"app.clipboard.pasteImage": {
 		defaultKeys: getDefaultPasteImageKeys(),

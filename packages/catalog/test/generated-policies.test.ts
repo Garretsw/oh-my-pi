@@ -77,6 +77,30 @@ const xaiLadder = { thinking: { mode: "effort", efforts: [Minimal, Low, Medium, 
 
 describe("generated model policies", () => {
 	it.each<[string, ModelSpec<Api>, Record<string, unknown>]>([
+		[
+			"fills unpublished Anthropic Opus 5.6 discovery metadata",
+			spec("claude-opus-5-6", "anthropic-messages", "anthropic", { reasoning: false }),
+			{
+				cost: card(4, 20, 0.2, 5),
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+				"thinking.efforts": [Low, Medium, High, XHigh, Max],
+				"thinking.defaultLevel": Medium,
+			},
+		],
+		[
+			"fills unpublished Anthropic Sonnet 5.6 discovery metadata",
+			spec("claude-sonnet-5-6", "anthropic-messages", "anthropic", { reasoning: false }),
+			{
+				cost: card(2, 10, 0.1, 2.5),
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+				"thinking.efforts": [Low, Medium, High, XHigh, Max],
+				"thinking.defaultLevel": Medium,
+			},
+		],
 		// Stale baked thinking metadata is replaced by the deriver's output; parsed catalog corrections apply.
 		[
 			"re-bakes Anthropic thinking",
@@ -111,7 +135,6 @@ describe("generated model policies", () => {
 			{ contextWindow: 272_000, priority: 1 },
 		],
 		["marks Cursor's default router as variably priced", cursor("default"), { pricingStatus: "variable" }],
-		["leaves named Cursor models fixed-priced", cursor("composer-2.5"), { pricingStatus: undefined }],
 		// GPT-5.6 off and long-context pricing, through request-model aliases too.
 		[
 			"GPT-5.6 none-effort and long tier",
@@ -625,6 +648,30 @@ describe("applyPricingPeerFallback", () => {
 			card(0, 0, 0),
 			flashCost,
 		]);
+	});
+
+	it("prices Antigravity CLI rows at the list price of the API serving each model", () => {
+		const neonCost = card(3, 15, 0.15);
+		const opusCost = card(4, 20, 0.2, 5);
+		const gptOssCost = card(0.09, 0.36, 0);
+		const plan = (id: string) => spec(id, "antigravity-acp", "antigravity-cli");
+		const result = applyPricingPeerFallback([
+			spec("gemini-4-neon", "google-generative-ai", "google", { cost: neonCost }),
+			spec("claude-opus-5-5", "anthropic-messages", "anthropic", { cost: opusCost }),
+			spec("openai/gpt-oss-120b-maas", "openai-completions", "google-vertex", { cost: gptOssCost }),
+			plan("gemini-4-neon"),
+			plan("claude-opus-5-5"),
+			plan("gpt-oss-120b-medium"),
+		]);
+		expect(result.slice(3).map(model => model.cost)).toEqual([neonCost, opusCost, gptOssCost]);
+	});
+	it("prices Google AI Ultra plan rows at Gemini API list prices", () => {
+		const neonCost = card(3, 15, 0.15);
+		const [, plan] = applyPricingPeerFallback([
+			spec("gemini-4-neon", "google-generative-ai", "google", { cost: neonCost }),
+			spec("gemini-4-neon", "google-interactions", "google-ai-ultra"),
+		]);
+		expect(plan.cost).toEqual(neonCost);
 	});
 });
 

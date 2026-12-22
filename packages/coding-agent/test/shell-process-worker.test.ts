@@ -95,7 +95,7 @@ function onTerminal(
 
 describe("shell process on pipes", () => {
 	it("runs omp's utilities and tools ahead of PATH on its own stdin, and exits with the command's status", async () => {
-		using tempDir = TempDir.createSync("@omp-shell-process-");
+		using tempDir = TempDir.createSync("omp-shell-process-");
 		// No directory on the search path has any of them.
 		const lookup = `PATH='${tempDir.path()}'`;
 
@@ -145,9 +145,20 @@ describe("shell process on pipes", () => {
 			const { exitCode, printed } = await terminate("/bin/sh -c 'echo $$; exec sleep 60'; echo after", "SIGTERM");
 
 			expect(exitCode).toBe(143);
-			// Nothing after the program ran, and the program is gone with its shell.
+			// Nothing after the program ran, and the program is gone with its shell. Its exit and
+			// reaping can trail the shell's own exit, so give it a bounded moment.
 			expect(printed).toMatch(/^\d+\n$/);
-			expect(() => process.kill(Number(printed), 0)).toThrow();
+			const pid = Number(printed);
+			let alive = true;
+			for (const deadline = Date.now() + 5_000; alive && Date.now() < deadline;) {
+				try {
+					process.kill(pid, 0);
+					await Bun.sleep(20);
+				} catch {
+					alive = false;
+				}
+			}
+			expect(alive).toBe(false);
 		},
 		60_000,
 	);
@@ -225,7 +236,7 @@ describe.skipIf(process.platform === "win32")("shell process URL paths", () => {
 	let local: string;
 	let skill: string;
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@omp-shell-process-urls-");
+		tempDir = TempDir.createSync("omp-shell-process-urls-");
 		root = await fs.realpath(tempDir.path());
 		({ source, local, skill } = await fixture(root));
 	});
@@ -387,7 +398,7 @@ describe.skipIf(process.platform === "win32")("shell process on a pseudo-termina
 		// that went on is still running whenever it judged the interrupt, so the list runs on to
 		// `after`. The program's report a second after it caught the interrupt only gives a shell that
 		// wrongly stopped time to show it; it cannot change the outcome for one that went on.
-		using tempDir = TempDir.createSync("@omp-shell-process-interrupt-");
+		using tempDir = TempDir.createSync("omp-shell-process-interrupt-");
 		const gate = path.join(tempDir.path(), "gate");
 		const handler = `/bin/sh -c 'trap "echo caught; got=1" INT; echo ready; while [ -z "$got" ]; do sleep 0.05; done; sleep 1; echo outlived; while [ ! -e "${gate}" ]; do sleep 0.05; done'`;
 		const shell = onTerminal(`${handler}; echo after`, os.tmpdir());

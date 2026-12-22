@@ -1,7 +1,9 @@
+import { setImmediate } from "node:timers/promises";
 import { describe, expect, it } from "bun:test";
 import { type AssistantMessage, type AssistantMessageEvent, type TextContent, type ToolCall } from "@oh-my-pi/pi-ai";
 import { parseStreamingJson } from "@oh-my-pi/pi-utils";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import {
 	getStreamingPartialJson,
@@ -18,7 +20,10 @@ import { CostCapError } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 const LITERAL = 'synthetic-stream-"credential"';
 const REGEX_VALUE = "FGHJKLMN";
 
-function fixture(stopReason: AssistantMessage["stopReason"] = "stop") {
+function fixture({
+	stopReason = "stop",
+	healThinking = false,
+}: { stopReason?: AssistantMessage["stopReason"]; healThinking?: boolean } = {}) {
 	const raw: AssistantMessage = {
 		role: "assistant",
 		content: [],
@@ -44,7 +49,8 @@ function fixture(stopReason: AssistantMessage["stopReason"] = "stop") {
 		"Q".repeat(43),
 	);
 	const inner = new AssistantMessageEventStream();
-	return { raw, obfuscator, inner, stream: obfuscateProviderStream(obfuscator, inner) };
+	const stream = obfuscateProviderStream(obfuscator, healThinking ? wrapLeakedThinkingStream(inner) : inner);
+	return { raw, obfuscator, inner, stream };
 }
 
 async function collect(stream: AssistantMessageEventStream): Promise<AssistantMessageEvent[]> {
@@ -83,6 +89,56 @@ function deltasOf(events: AssistantMessageEvent[], type: "text_delta" | "thinkin
 }
 
 describe("provider secret stream", () => {
+	it("settles the redacted text at the provider's text_end while the turn stays open", async () => {
+		const { raw, obfuscator, inner, stream } = fixture({ healThinking: true });
+		const events: AssistantMessageEvent[] = [];
+		const drained = (async () => {
+			for await (const event of stream) events.push(event);
+		})();
+		const text = `Alpha beta gamma ${LITERAL} <thi`;
+		inner.push({ type: "start", partial: raw });
+		pushBlockDeltas(inner, raw, "text", text, text.length);
+		// Both projectors drain on microtasks; take the snapshot on the next event-loop turn.
+		await setImmediate();
+		const beforeDone = events.slice();
+		inner.push({ type: "done", reason: "stop", message: raw });
+		await drained;
+
+		const masked = obfuscator.obfuscate(text);
+		expect(beforeDone.at(-1)).toMatchObject({
+			type: "text_end",
+			content: masked,
+			partial: { content: [{ type: "text", text: masked }] },
+		});
+		expect(
+			deltasOf(beforeDone, "text_delta")
+				.map(event => event.delta)
+				.join(""),
+		).toBe(masked);
+		expect(events.slice(beforeDone.length)).toMatchObject([{ type: "done" }]);
+	});
+
+	// The next title can be many seconds away: holding a tail back would show a cut-off title until then.
+	it("sends each thinking title whole as it arrives, marked and masked", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const titles = ["Checking when the timer gets cleared.\n", `Testing ${LITERAL} on the key.\n`, "Wrapping up.\n"];
+		const block = { type: "thinking" as const, thinking: "", titles: true };
+		raw.content.push(block);
+		inner.push({ type: "start", partial: raw });
+		inner.push({ type: "thinking_start", contentIndex: 0, partial: raw });
+		for (const delta of titles) {
+			block.thinking += delta;
+			inner.push({ type: "thinking_delta", contentIndex: 0, delta, partial: snapshot(raw) });
+		}
+		inner.push({ type: "thinking_end", contentIndex: 0, content: block.thinking, partial: raw });
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const deltas = deltasOf(await collect(stream), "thinking_delta");
+		expect(deltas.map(event => event.delta)).toEqual(titles.map(title => obfuscator.obfuscate(title)));
+		expect(deltas[1]!.delta).not.toContain(LITERAL);
+		expect(deltas.map(event => event.partial.content[0])).toMatchObject(titles.map(() => ({ titles: true })));
+	});
+
 	it("holds split text and lookaround matches out of deltas and mutable partials", async () => {
 		const { raw, obfuscator, inner, stream } = fixture();
 		const text = `visible ${LITERAL}`;
@@ -128,7 +184,7 @@ describe("provider secret stream", () => {
 	});
 
 	it("rebuilds the tool JSON from sanitized arguments and drops unsafe duplicate native replay", async () => {
-		const { raw, obfuscator, inner, stream } = fixture("toolUse");
+		const { raw, obfuscator, inner, stream } = fixture({ stopReason: "toolUse" });
 		const call: ToolCall = {
 			type: "toolCall",
 			id: "call-1",
@@ -197,7 +253,7 @@ describe("provider secret stream", () => {
 	});
 
 	it("streams compact redacted tool JSON that the finished arguments extend", async () => {
-		const { raw, obfuscator, inner, stream } = fixture("toolUse");
+		const { raw, obfuscator, inner, stream } = fixture({ stopReason: "toolUse" });
 		const args = { command: `echo one two three ${LITERAL} four five six seven eight`, i: "print the words" };
 		const wire = JSON.stringify(args, null, 2);
 		const call: ToolCall = { type: "toolCall", id: "call-1", name: "bash", arguments: {} };
@@ -267,7 +323,7 @@ describe("provider secret stream", () => {
 	});
 
 	it("redacts error events and releases pending text from the terminal message only", async () => {
-		const { raw, obfuscator, inner, stream } = fixture("error");
+		const { raw, obfuscator, inner, stream } = fixture({ stopReason: "error" });
 		raw.content.push({ type: "text", text: LITERAL });
 		raw.errorMessage = `provider echoed ${LITERAL}`;
 		raw.stopDetails = { type: "error", explanation: LITERAL };
@@ -283,6 +339,32 @@ describe("provider secret stream", () => {
 			{ type: "error", error: { content: [{ text: masked }], errorMessage: `provider echoed ${masked}` } },
 		]);
 		expect((await stream.result()).stopDetails?.explanation).toBe(masked);
+	});
+
+	it("forwards a retried attempt's balancing end after the provider reset its message", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const collected = collect(stream);
+		inner.push({ type: "start", partial: raw });
+		// Codex opens an empty reasoning block, hits a retryable error, balances the
+		// open block, then resets the live message before the consumer reads either event.
+		raw.content.push({ type: "thinking", thinking: "" });
+		inner.push({ type: "thinking_start", contentIndex: 0, partial: raw });
+		inner.push({ type: "thinking_end", contentIndex: 0, content: "", partial: raw });
+		raw.content.length = 0;
+		// The retry delay lets the consumer drain the queued events against the reset message.
+		await setImmediate();
+		pushBlockDeltas(inner, raw, "text", `retried ${LITERAL}`, 4);
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const masked = obfuscator.obfuscate(`retried ${LITERAL}`);
+		const events = await collected;
+		expect(events.find(event => event.type === "thinking_end")).toMatchObject({ content: "" });
+		expect(
+			deltasOf(events, "text_delta")
+				.map(event => event.delta)
+				.join(""),
+		).toBe(masked);
+		expect(await stream.result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: masked }] });
 	});
 
 	it("keeps receiver redaction and local work attached when outbound policy changes midstream", async () => {
@@ -337,11 +419,15 @@ describe("provider secret stream", () => {
 		inner.push({ type: "text_start", contentIndex: 2, partial: raw });
 		inner.push({ type: "text_end", contentIndex: 2, content: clean, partial: raw });
 		raw.providerPayload = {
-			type: "geminiNativeContent",
+			type: "cursorHistory",
+			wireRoute: "test-route",
 			digest: "replay-digest",
-			content: {
-				parts: [{ text: thinking.thinking, thoughtSignature: LITERAL }, { inlineData: { data: LITERAL } }],
-			},
+			records: [
+				JSON.stringify({
+					role: "assistant",
+					content: [{ type: "reasoning", text: thinking.thinking, providerOptions: { signature: LITERAL } }],
+				}),
+			],
 		};
 		raw.ttft = 17;
 		raw.usage.output = 13;
